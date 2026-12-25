@@ -4,6 +4,10 @@
  */
 
 const encoder = new TextEncoder()
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+/** @type {WeakMap<ArrayBuffer, CryptoKey>} */
+const hmacKeyCache = new WeakMap()
 
 /** @type {Record<string, string>} */
 const HOST_SERVICES = {
@@ -151,7 +155,7 @@ export class AwsV4Signer {
 
     this.method = method || (body ? 'POST' : 'GET')
     this.url = new URL(url)
-    this.headers = new Headers(headers || {})
+    this.headers = new Headers(headers)
     this.body = body
 
     this.accessKeyId = accessKeyId
@@ -185,9 +189,13 @@ export class AwsV4Signer {
     }
 
     // headers are always lowercase in keys()
-    this.signableHeaders = ['host', ...this.headers.keys()]
-      .filter(header => allHeaders || !UNSIGNABLE_HEADERS.has(header))
-      .sort()
+    this.signableHeaders = ['host']
+    for (const header of this.headers.keys()) {
+      if (allHeaders || !UNSIGNABLE_HEADERS.has(header)) {
+        this.signableHeaders.push(header)
+      }
+    }
+    this.signableHeaders.sort()
 
     this.signedHeaders = this.signableHeaders.join(';')
 
@@ -197,7 +205,7 @@ export class AwsV4Signer {
       .map(header => header + ':' + (header === 'host' ? this.url.host : (this.headers.get(header) || '').replace(/\s+/g, ' ')))
       .join('\n')
 
-    this.credentialString = [this.datetime.slice(0, 8), this.region, this.service, 'aws4_request'].join('/')
+    this.credentialString = this.datetime.slice(0, 8) + '/' + this.region + '/' + this.service + '/aws4_request'
 
     if (this.signQuery) {
       if (this.service === 's3' && !params.has('X-Amz-Expires')) {
@@ -222,21 +230,23 @@ export class AwsV4Signer {
     }
     this.encodedPath = encodeRfc3986(this.encodedPath)
 
-    const seenKeys = new Set()
-    this.encodedSearch = [...this.url.searchParams]
-      .filter(([k]) => {
-        if (!k) return false // no empty keys
-        if (this.service === 's3') {
-          if (seenKeys.has(k)) return false // first val only for S3
+    if (!this.url.search) {
+      this.encodedSearch = ''
+    } else {
+      const seenKeys = this.service === 's3' ? new Set() : null
+      /** @type {[string, string][]} */
+      const pairs = []
+      for (const [k, v] of this.url.searchParams) {
+        if (!k) continue // no empty keys
+        if (seenKeys) {
+          if (seenKeys.has(k)) continue // first val only for S3
           seenKeys.add(k)
         }
-        return true
-      })
-      .map(pair => pair.map(p => encodeRfc3986(encodeURIComponent(p))))
-      // @ts-expect-error "k1 is possibly undefined" due to overzealous noUncheckedIndexedAccess
-      .sort(([k1, v1], [k2, v2]) => k1 < k2 ? -1 : k1 > k2 ? 1 : v1 < v2 ? -1 : v1 > v2 ? 1 : 0)
-      .map(pair => pair.join('='))
-      .join('&')
+        pairs.push([encodeRfc3986(encodeURIComponent(k)), encodeRfc3986(encodeURIComponent(v))])
+      }
+      pairs.sort(([k1, v1], [k2, v2]) => k1 < k2 ? -1 : k1 > k2 ? 1 : v1 < v2 ? -1 : v1 > v2 ? 1 : 0)
+      this.encodedSearch = pairs.map(pair => pair[0] + '=' + pair[1]).join('&')
+    }
   }
 
   /**
@@ -281,7 +291,7 @@ export class AwsV4Signer {
    */
   async signature() {
     const date = this.datetime.slice(0, 8)
-    const cacheKey = [this.secretAccessKey, date, this.region, this.service].join()
+    const cacheKey = this.secretAccessKey + ',' + date + ',' + this.region + ',' + this.service
     let kCredentials = this.cache.get(cacheKey)
     if (!kCredentials) {
       const kDate = await hmac('AWS4' + this.secretAccessKey, date)
@@ -290,7 +300,12 @@ export class AwsV4Signer {
       kCredentials = await hmac(kService, 'aws4_request')
       this.cache.set(cacheKey, kCredentials)
     }
-    return buf2hex(await hmac(kCredentials, await this.stringToSign()))
+    let cryptoKey = hmacKeyCache.get(kCredentials)
+    if (!cryptoKey) {
+      cryptoKey = await importHmacKey(kCredentials)
+      hmacKeyCache.set(kCredentials, cryptoKey)
+    }
+    return buf2hex(await crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(await this.stringToSign())))
   }
 
   /**
@@ -325,13 +340,33 @@ export class AwsV4Signer {
   async hexBodyHash() {
     let hashHeader = this.headers.get('X-Amz-Content-Sha256') || (this.service === 's3' && this.signQuery ? 'UNSIGNED-PAYLOAD' : null)
     if (hashHeader == null) {
-      if (this.body && typeof this.body !== 'string' && !('byteLength' in this.body)) {
+      if (!this.body) {
+        return EMPTY_SHA256
+      }
+      if (typeof this.body !== 'string' && !('byteLength' in this.body)) {
         throw new Error('body must be a string, ArrayBuffer or ArrayBufferView, unless you include the X-Amz-Content-Sha256 header')
       }
-      hashHeader = buf2hex(await hash(this.body || ''))
+      if (typeof this.body !== 'string' && this.body.byteLength === 0) {
+        return EMPTY_SHA256
+      }
+      hashHeader = buf2hex(await hash(this.body))
     }
     return hashHeader
   }
+}
+
+/**
+ * @param {string | BufferSource} key
+ * @returns {Promise<CryptoKey>}
+ */
+function importHmacKey(key) {
+  return crypto.subtle.importKey(
+    'raw',
+    typeof key === 'string' ? encoder.encode(key) : key,
+    { name: 'HMAC', hash: { name: 'SHA-256' } },
+    false,
+    ['sign'],
+  )
 }
 
 /**
@@ -340,14 +375,7 @@ export class AwsV4Signer {
  * @returns {Promise<ArrayBuffer>}
  */
 async function hmac(key, string) {
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    typeof key === 'string' ? encoder.encode(key) : key,
-    { name: 'HMAC', hash: { name: 'SHA-256' } },
-    false,
-    ['sign'],
-  )
-  return crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(string))
+  return crypto.subtle.sign('HMAC', await importHmacKey(key), encoder.encode(string))
 }
 
 /**
@@ -358,7 +386,7 @@ async function hash(content) {
   return crypto.subtle.digest('SHA-256', typeof content === 'string' ? encoder.encode(content) : content)
 }
 
-const HEX_CHARS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+const HEX_BYTES = Array.from({ length: 256 }, (_, i) => (i < 16 ? '0' : '') + i.toString(16))
 
 /**
  * @param {ArrayBufferLike} arrayBuffer
@@ -368,11 +396,8 @@ function buf2hex(arrayBuffer) {
   const buffer = new Uint8Array(arrayBuffer)
   let out = ''
   for (let idx = 0; idx < buffer.length; idx++) {
-    const n = buffer[idx]
-    // @ts-expect-error "n is possibly undefined" due to overzealous noUncheckedIndexedAccess
-    out += HEX_CHARS[(n >>> 4) & 0xF]
-    // @ts-expect-error "n is possibly undefined" due to overzealous noUncheckedIndexedAccess
-    out += HEX_CHARS[n & 0xF]
+    // @ts-expect-error "buffer[idx] is possibly undefined" due to overzealous noUncheckedIndexedAccess
+    out += HEX_BYTES[buffer[idx]]
   }
   return out
 }
